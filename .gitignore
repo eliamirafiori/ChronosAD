@@ -196,3 +196,6 @@ pyrightconfig.json
 
 wandb/
 qualitative_results/
+
+# Datasets
+datasets/
