@@ -72,3 +72,11 @@ An example is:
 ```bash
 python main.py --dataset_path ./datasets/cwru/raw/ --model ChronosLSTM --dataset_name cwru --batch_size 32 --context 250 --num_epochs 30 --learning_rate 0.001 --gpu_idx 0 --qualitative_results
 ```
+
+```bash
+python main.py \
+--dataset_path ./datasets/comcat/ --dataset_name comcat \
+--cross_test switzerland --cross_test_path ./datasets/comcat/tests/ \
+--model ChronosLSTM --batch_size 32 --context 5 --num_epochs 30 --learning_rate 0.001 \
+--gpu_idx 0 --qualitative_results
+```

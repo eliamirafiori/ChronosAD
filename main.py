@@ -1,6 +1,8 @@
 import torch
 import wandb
 import argparse
+import os
+import glob
 import transformers
 
 import numpy as np
@@ -217,6 +219,27 @@ def main(args):
             bin_size_days=30,
             mag_threshold=3.5,
         )
+    elif args.dataset_name.lower() == "italy":
+        dataGenerator = comcat_dataset_generator(
+            path=args.dataset_path,
+            context=args.context,
+            bin_size_days=30,
+            mag_threshold=3.5,
+        )
+    elif args.dataset_name.lower() == "switzerland":
+        dataGenerator = comcat_dataset_generator(
+            path=args.dataset_path,
+            context=args.context,
+            bin_size_days=30,
+            mag_threshold=3.5,
+        )
+    elif args.dataset_name.lower() == "japan":
+        dataGenerator = comcat_dataset_generator(
+            path=args.dataset_path,
+            context=args.context,
+            bin_size_days=30,
+            mag_threshold=3.5,
+        )
     elif args.dataset_name.lower() == "landinggear":
         dataGenerator = landingGear_dataset_generator(args.dataset_path, args.context)
     elif args.dataset_name.lower() == "forda":
@@ -330,6 +353,79 @@ def main(args):
             )
             print("Qualitative results saved!")
 
+        # --- Cross-test phase ---
+        if args.cross_test is not None:
+            cross_path = os.path.join(args.cross_test_path, args.cross_test)
+            # Fall back to base path if subdirectory doesn't exist or has no CSVs.
+            if not glob.glob(os.path.join(cross_path, "*.csv")):
+                cross_path = args.cross_test_path
+            cross_model_path = f".cache/cross_test_model_{args.dataset_name}_{fileName}.pt"
+
+            # Save the trained model for cross-testing.
+            torch.save(model.state_dict(), cross_model_path)
+            print(f"Model saved to {cross_model_path} for cross-testing.")
+
+            # Generate cross-test data using the same comcat generator.
+            cross_gen = comcat_dataset_generator(
+                path=cross_path,
+                context=args.context,
+                bin_size_days=30,
+                mag_threshold=3.5,
+            )
+
+            for cross_file, cross_data in cross_gen:
+                cross_embeddings = get_chronos_cache_embeddings(
+                    cross_file, args.cross_test, args.context
+                )
+                if cross_embeddings is None:
+                    cross_embeddings = create_chronos_embeddings(
+                        cross_data, args.batch_size, device
+                    )
+                    save_chronos_cache_embeddings(
+                        cross_embeddings, cross_file, args.cross_test, args.context
+                    )
+
+                # Cross-test data: all data is held-out (no train/test split).
+                cross_X = cross_embeddings.loc[:, cross_embeddings.columns != "class"]
+                cross_y = cross_embeddings["class"]
+
+                if len(cross_X) == 0:
+                    print(f"Skipping cross-test {cross_file}: no data.")
+                    continue
+
+                # Check that both classes are present for meaningful metrics.
+                if len(np.unique(cross_y)) < 2:
+                    print(
+                        f"Skipping cross-test {cross_file}: only one class present "
+                        f"(counts: {np.bincount(np.astype(np.array(cross_y), int))})."
+                    )
+                    continue
+
+                # Reconstruct model with same number of channels as training.
+                cross_model = ChronosLSTM(
+                    device, train_X.shape[1], dataset=args.cross_test
+                ).to(device)
+                cross_model.load_state_dict(torch.load(cross_model_path))
+                cross_model.eval()
+
+                # Reuse the same criterion (pos_weight from training).
+                cross_criterion = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+
+                print(f"Cross-testing on {cross_file} (trained on {fileName})...")
+                cross_predictions = evaluate_model(
+                    cross_model,
+                    cross_criterion,
+                    cross_X,
+                    cross_y,
+                    device,
+                    args.batch_size,
+                    wandb_run,
+                    f"cross_test/{args.cross_test}/{cross_file}",
+                )
+
+                # Clean up the temporary model file.
+                os.remove(cross_model_path)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -357,6 +453,21 @@ if __name__ == "__main__":
     # Dataset specific parameters.
     parser.add_argument("--dataset_path", type=str, required=True)
     parser.add_argument("--dataset_name", type=str, required=True)
+
+    # Cross-test specific parameters.
+    parser.add_argument(
+        "--cross_test",
+        type=str,
+        default=None,
+        help="Dataset name to cross-test on (e.g., switzerland, japan). "
+        "If set, the model trained on --dataset_name will be evaluated on this dataset.",
+    )
+    parser.add_argument(
+        "--cross_test_path",
+        type=str,
+        default="./datasets/comcat/tests/",
+        help="Base path containing test/ subfolders with cross-test CSVs.",
+    )
 
     args = parser.parse_args()
     main(args)
