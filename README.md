@@ -70,13 +70,37 @@ I downloaded CWRU from [Kaggle](https://www.kaggle.com/datasets/brjapon/cwru-bea
 An example is:
 
 ```bash
-python main.py --dataset_path ./datasets/cwru/raw/ --model ChronosLSTM --dataset_name cwru --batch_size 32 --context 250 --num_epochs 30 --learning_rate 0.001 --gpu_idx 0 --qualitative_results
+rm -rf .cache/
 ```
 
 ```bash
+python main.py --dataset_path ./datasets/cwru/raw/ --model ChronosLSTM --dataset_name cwru --batch_size 32 --context 250 --num_epochs 30 --learning_rate 0.001 --gpu_idx 0 --qualitative_results
+```
+
+## CROSS-TEST
+
+```bash
 python main.py \
---dataset_path ./datasets/comcat/ --dataset_name comcat \
---cross_test switzerland --cross_test_path ./datasets/comcat/tests/ \
---model ChronosLSTM --batch_size 32 --context 5 --num_epochs 30 --learning_rate 0.001 \
---gpu_idx 0 --qualitative_results
+   --dataset_path ./datasets/comcat/ --dataset_name italy \
+   --cross_test austria --cross_test_path ./datasets/comcat/tests/ \
+   --model ChronosLSTM --num_epochs 100 --anomaly_rate 0.2 \
+   --context 5 --bin_size_days 30 --cross_test_anomaly_rate 0.2 --gpu_idx 0
+```
+
+## TRAINING ON MULTIPLE DATASETS - TEST ON A DIFFERENT DATASET
+
+```bash
+python main.py \
+  --dataset_names italy,switzerland,japan \
+  --dataset_paths ./datasets/comcat/,./datasets/comcat/tests/switzerland/,./datasets/comcat/tests/ \
+  --cross_test austria \
+  --cross_test_path ./datasets/comcat/tests/ \
+  --model ChronosLSTM \
+  --context 5 \
+  --num_epochs 100 \
+  --bin_size_days 30 \
+  --anomaly_rate 0.2 \
+  --cross_test_anomaly_rate 0.2 \
+  --normalize \
+  --gpu_idx 0
 ```

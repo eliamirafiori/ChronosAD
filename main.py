@@ -210,35 +210,33 @@ def main(args):
     wandb_run = wandb
 
     dataGenerator = None
-    if args.dataset_name.lower() == "cwru":
+    multi_region = args.dataset_names is not None and args.dataset_paths is not None
+
+    if multi_region:
+        names = [n.strip() for n in args.dataset_names.split(",")]
+        paths = [p.strip() for p in args.dataset_paths.split(",")]
+        if len(names) != len(paths):
+            raise Exception(
+                "--dataset_names and --dataset_paths must have the same number "
+                f"of entries (got {len(names)} names and {len(paths)} paths)."
+            )
+        # Validate all are comcat-based datasets.
+        for n in names:
+            if n.lower() not in ("comcat", "italy", "switzerland", "japan"):
+                raise Exception(
+                    f"Multi-region training currently supports only comcat-based "
+                    f"datasets. Got: {n}"
+                )
+    elif args.dataset_name.lower() == "cwru":
         dataGenerator = cwru_dataset_generator(args.dataset_path, args.context)
-    elif args.dataset_name.lower() == "comcat":
+    elif args.dataset_name.lower() in ("comcat", "italy", "switzerland", "japan"):
         dataGenerator = comcat_dataset_generator(
             path=args.dataset_path,
             context=args.context,
-            bin_size_days=30,
-            mag_threshold=3.5,
-        )
-    elif args.dataset_name.lower() == "italy":
-        dataGenerator = comcat_dataset_generator(
-            path=args.dataset_path,
-            context=args.context,
-            bin_size_days=30,
-            mag_threshold=3.5,
-        )
-    elif args.dataset_name.lower() == "switzerland":
-        dataGenerator = comcat_dataset_generator(
-            path=args.dataset_path,
-            context=args.context,
-            bin_size_days=30,
-            mag_threshold=3.5,
-        )
-    elif args.dataset_name.lower() == "japan":
-        dataGenerator = comcat_dataset_generator(
-            path=args.dataset_path,
-            context=args.context,
-            bin_size_days=30,
-            mag_threshold=3.5,
+            bin_size_days=args.bin_size_days,
+            mag_threshold=args.mag_threshold,
+            anomaly_rate=args.anomaly_rate,
+            normalize=args.normalize,
         )
     elif args.dataset_name.lower() == "landinggear":
         dataGenerator = landingGear_dataset_generator(args.dataset_path, args.context)
@@ -271,52 +269,77 @@ def main(args):
     else:
         raise Exception("Error: Wrong dataset name!")
 
-    for fileName, data in dataGenerator:
-        embeddings = get_chronos_cache_embeddings(
-            fileName, args.dataset_name, args.context
-        )
-        if embeddings is None:
-            embeddings = create_chronos_embeddings(data, args.batch_size, device)
-            save_chronos_cache_embeddings(
-                embeddings, fileName, args.dataset_name, args.context
-            )
+    if multi_region:
+        # --- Multi-region training: combine embeddings from all datasets ---
+        all_embeddings = []
+        all_source_names = []
 
-        embeddings = shuffle(embeddings, random_state=args.seed)
+        for name, path in zip(names, paths):
+            print(f"Loading multi-region dataset: {name} from {path}")
+            gen = comcat_dataset_generator(
+                path=path,
+                context=args.context,
+                bin_size_days=args.bin_size_days,
+                mag_threshold=args.mag_threshold,
+                anomaly_rate=args.anomaly_rate,
+                normalize=args.normalize,
+            )
+            for fileName, data in gen:
+                cache_name = f"{name}_{fileName}"
+                embeddings = get_chronos_cache_embeddings(
+                    cache_name, name, args.context
+                )
+                if embeddings is None:
+                    embeddings = create_chronos_embeddings(
+                        data, args.batch_size, device
+                    )
+                    save_chronos_cache_embeddings(
+                        embeddings, cache_name, name, args.context
+                    )
+                embeddings["source_dataset"] = name
+                all_embeddings.append(embeddings)
+                all_source_names.append(name)
+
+        if not all_embeddings:
+            raise Exception("No embeddings loaded for multi-region training.")
+
+        combined = pd.concat(all_embeddings, ignore_index=True)
+        combined = shuffle(combined, random_state=args.seed)
 
         train_X, test_X, train_y, test_y = train_test_split(
-            embeddings.loc[:, embeddings.columns != "class"],
-            embeddings["class"],
+            combined.loc[:, ~combined.columns.isin(["class", "source_dataset"])],
+            combined["class"],
             test_size=0.2,
-            stratify=embeddings["class"],
+            stratify=combined["class"],
             random_state=args.seed,
         )
 
         class_counts = np.bincount(
             np.astype(np.array(train_y), int)
-        )  # Count occurrences of each class.
+        )
         if len(class_counts) < 2 or class_counts.min() < 2:
-            print(
-                f"Skipping {fileName}: not enough samples per class "
-                f"(counts: {class_counts})"
+            raise Exception(
+                f"Not enough samples per class in combined training data "
+                f"(counts: {class_counts})."
             )
-            continue
 
         num_classes = len(class_counts)
-
         weights = class_counts.sum() / (num_classes * class_counts)
         pos_weight = torch.tensor(weights[1], dtype=torch.float32)
 
         model = None
         if args.model.lower() == "chronoslstm":
-            model = ChronosLSTM(device, train_X.shape[1], dataset=args.dataset_name).to(
-                device
-            )
+            model = ChronosLSTM(
+                device, train_X.shape[1], dataset="+".join(names)
+            ).to(device)
         else:
             raise Exception("Error: Invalid model name!")
 
         criterion = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight)
         optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
 
+        train_name = "+".join(names)
+        print(f"Starting multi-region training on: {train_name}")
         train_model(
             model,
             criterion,
@@ -327,7 +350,7 @@ def main(args):
             device,
             args.batch_size,
             wandb_run,
-            fileName,
+            train_name,
         )
 
         predictions = evaluate_model(
@@ -338,39 +361,29 @@ def main(args):
             device,
             args.batch_size,
             wandb_run,
-            fileName,
+            train_name,
         )
 
         if args.qualitative_results:
-            test_x_orignal = data.loc[test_X.index, data.columns != "class"]
-            test_y_orignal = data.loc[test_X.index, data.columns == "class"]
-            print("Saving qualitative results [...]")
-            save_qualitative_results(
-                test_x_orignal,
-                test_y_orignal,
-                predictions,
-                args.dataset_name + "_" + fileName,
-            )
-            print("Qualitative results saved!")
+            print("Qualitative results not supported for multi-region training.")
 
-        # --- Cross-test phase ---
+        # --- Cross-test phase (multi-region) ---
         if args.cross_test is not None:
             cross_path = os.path.join(args.cross_test_path, args.cross_test)
-            # Fall back to base path if subdirectory doesn't exist or has no CSVs.
             if not glob.glob(os.path.join(cross_path, "*.csv")):
                 cross_path = args.cross_test_path
-            cross_model_path = f".cache/cross_test_model_{args.dataset_name}_{fileName}.pt"
+            cross_model_path = f".cache/cross_test_model_multi_{'_'.join(names)}.pt"
 
-            # Save the trained model for cross-testing.
             torch.save(model.state_dict(), cross_model_path)
             print(f"Model saved to {cross_model_path} for cross-testing.")
 
-            # Generate cross-test data using the same comcat generator.
             cross_gen = comcat_dataset_generator(
                 path=cross_path,
                 context=args.context,
-                bin_size_days=30,
-                mag_threshold=3.5,
+                bin_size_days=args.cross_test_bin_size if args.cross_test_bin_size is not None else args.bin_size_days,
+                mag_threshold=args.cross_test_mag_threshold if args.cross_test_mag_threshold is not None else args.mag_threshold,
+                anomaly_rate=args.cross_test_anomaly_rate if args.cross_test_anomaly_rate is not None else args.anomaly_rate,
+                normalize=args.normalize,
             )
 
             for cross_file, cross_data in cross_gen:
@@ -385,7 +398,6 @@ def main(args):
                         cross_embeddings, cross_file, args.cross_test, args.context
                     )
 
-                # Cross-test data: all data is held-out (no train/test split).
                 cross_X = cross_embeddings.loc[:, cross_embeddings.columns != "class"]
                 cross_y = cross_embeddings["class"]
 
@@ -393,7 +405,6 @@ def main(args):
                     print(f"Skipping cross-test {cross_file}: no data.")
                     continue
 
-                # Check that both classes are present for meaningful metrics.
                 if len(np.unique(cross_y)) < 2:
                     print(
                         f"Skipping cross-test {cross_file}: only one class present "
@@ -401,18 +412,18 @@ def main(args):
                     )
                     continue
 
-                # Reconstruct model with same number of channels as training.
                 cross_model = ChronosLSTM(
                     device, train_X.shape[1], dataset=args.cross_test
                 ).to(device)
                 cross_model.load_state_dict(torch.load(cross_model_path))
                 cross_model.eval()
 
-                # Reuse the same criterion (pos_weight from training).
                 cross_criterion = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight)
 
-                print(f"Cross-testing on {cross_file} (trained on {fileName})...")
-                cross_predictions = evaluate_model(
+                print(
+                    f"Cross-testing on {cross_file} (trained on {train_name})..."
+                )
+                evaluate_model(
                     cross_model,
                     cross_criterion,
                     cross_X,
@@ -423,7 +434,159 @@ def main(args):
                     f"cross_test/{args.cross_test}/{cross_file}",
                 )
 
-                # Clean up the temporary model file.
+            os.remove(cross_model_path)
+
+    else:
+        # --- Single-region training (existing behavior) ---
+        for fileName, data in dataGenerator:
+            embeddings = get_chronos_cache_embeddings(
+                fileName, args.dataset_name, args.context
+            )
+            if embeddings is None:
+                embeddings = create_chronos_embeddings(data, args.batch_size, device)
+                save_chronos_cache_embeddings(
+                    embeddings, fileName, args.dataset_name, args.context
+                )
+
+            embeddings = shuffle(embeddings, random_state=args.seed)
+
+            train_X, test_X, train_y, test_y = train_test_split(
+                embeddings.loc[:, embeddings.columns != "class"],
+                embeddings["class"],
+                test_size=0.2,
+                stratify=embeddings["class"],
+                random_state=args.seed,
+            )
+
+            class_counts = np.bincount(
+                np.astype(np.array(train_y), int)
+            )
+            if len(class_counts) < 2 or class_counts.min() < 2:
+                print(
+                    f"Skipping {fileName}: not enough samples per class "
+                    f"(counts: {class_counts})"
+                )
+                continue
+
+            num_classes = len(class_counts)
+
+            weights = class_counts.sum() / (num_classes * class_counts)
+            pos_weight = torch.tensor(weights[1], dtype=torch.float32)
+
+            model = None
+            if args.model.lower() == "chronoslstm":
+                model = ChronosLSTM(device, train_X.shape[1], dataset=args.dataset_name).to(
+                    device
+                )
+            else:
+                raise Exception("Error: Invalid model name!")
+
+            criterion = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+            optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
+
+            train_model(
+                model,
+                criterion,
+                optimizer,
+                train_X,
+                train_y,
+                args.num_epochs,
+                device,
+                args.batch_size,
+                wandb_run,
+                fileName,
+            )
+
+            predictions = evaluate_model(
+                model,
+                criterion,
+                test_X,
+                test_y,
+                device,
+                args.batch_size,
+                wandb_run,
+                fileName,
+            )
+
+            if args.qualitative_results:
+                test_x_orignal = data.loc[test_X.index, data.columns != "class"]
+                test_y_orignal = data.loc[test_X.index, data.columns == "class"]
+                print("Saving qualitative results [...]")
+                save_qualitative_results(
+                    test_x_orignal,
+                    test_y_orignal,
+                    predictions,
+                    args.dataset_name + "_" + fileName,
+                )
+                print("Qualitative results saved!")
+
+            # --- Cross-test phase (single-region) ---
+            if args.cross_test is not None:
+                cross_path = os.path.join(args.cross_test_path, args.cross_test)
+                if not glob.glob(os.path.join(cross_path, "*.csv")):
+                    cross_path = args.cross_test_path
+                cross_model_path = f".cache/cross_test_model_{args.dataset_name}_{fileName}.pt"
+
+                torch.save(model.state_dict(), cross_model_path)
+                print(f"Model saved to {cross_model_path} for cross-testing.")
+
+                cross_gen = comcat_dataset_generator(
+                    path=cross_path,
+                    context=args.context,
+                    bin_size_days=args.cross_test_bin_size if args.cross_test_bin_size is not None else args.bin_size_days,
+                    mag_threshold=args.cross_test_mag_threshold if args.cross_test_mag_threshold is not None else args.mag_threshold,
+                    anomaly_rate=args.cross_test_anomaly_rate if args.cross_test_anomaly_rate is not None else args.anomaly_rate,
+                    normalize=args.normalize,
+                )
+
+                for cross_file, cross_data in cross_gen:
+                    cross_embeddings = get_chronos_cache_embeddings(
+                        cross_file, args.cross_test, args.context
+                    )
+                    if cross_embeddings is None:
+                        cross_embeddings = create_chronos_embeddings(
+                            cross_data, args.batch_size, device
+                        )
+                        save_chronos_cache_embeddings(
+                            cross_embeddings, cross_file, args.cross_test, args.context
+                        )
+
+                    cross_X = cross_embeddings.loc[:, cross_embeddings.columns != "class"]
+                    cross_y = cross_embeddings["class"]
+
+                    if len(cross_X) == 0:
+                        print(f"Skipping cross-test {cross_file}: no data.")
+                        continue
+
+                    if len(np.unique(cross_y)) < 2:
+                        print(
+                            f"Skipping cross-test {cross_file}: only one class present "
+                            f"(counts: {np.bincount(np.astype(np.array(cross_y), int))})."
+                        )
+                        continue
+
+                    cross_model = ChronosLSTM(
+                        device, train_X.shape[1], dataset=args.cross_test
+                    ).to(device)
+                    cross_model.load_state_dict(torch.load(cross_model_path))
+                    cross_model.eval()
+
+                    cross_criterion = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+
+                    print(
+                        f"Cross-testing on {cross_file} (trained on {fileName})..."
+                    )
+                    evaluate_model(
+                        cross_model,
+                        cross_criterion,
+                        cross_X,
+                        cross_y,
+                        device,
+                        args.batch_size,
+                        wandb_run,
+                        f"cross_test/{args.cross_test}/{cross_file}",
+                    )
+
                 os.remove(cross_model_path)
 
 
@@ -451,22 +614,69 @@ if __name__ == "__main__":
     parser.add_argument("--learning_rate", type=float, default=0.001)
 
     # Dataset specific parameters.
-    parser.add_argument("--dataset_path", type=str, required=True)
-    parser.add_argument("--dataset_name", type=str, required=True)
+    parser.add_argument("--dataset_path", type=str, default=None,
+                        help="Path to the dataset folder (single-region mode).")
+    parser.add_argument("--dataset_name", type=str, default=None,
+                        help="Dataset name (single-region mode).")
+    parser.add_argument(
+        "--dataset_names", type=str, default=None,
+        help="Comma-separated list of dataset names for multi-region training "
+        "(e.g., italy,switzerland,japan). Overrides --dataset_name.",
+    )
+    parser.add_argument(
+        "--dataset_paths", type=str, default=None,
+        help="Comma-separated list of dataset paths matching --dataset_names "
+        "(e.g., ./datasets/comcat/,./datasets/comcat/tests/switzerland/).",
+    )
+    parser.add_argument(
+        "--bin_size_days", type=float, default=30.0,
+        help="Size of each time bin in days (used for both training and "
+        "cross-test unless overridden).",
+    )
+    parser.add_argument(
+        "--mag_threshold", type=float, default=3.5,
+        help="Magnitude threshold for anomaly labeling. A bin is anomaly if "
+        "its max magnitude exceeds this value. Ignored if --anomaly_rate is set.",
+    )
+    parser.add_argument(
+        "--anomaly_rate", type=float, default=None,
+        help="If set (e.g., 0.2), the top anomaly_rate fraction of bins by "
+        "max_magnitude in each catalog are labeled as anomalies, guaranteeing "
+        "both classes exist regardless of regional seismicity. Overrides "
+        "--mag_threshold.",
+    )
+    parser.add_argument(
+        "--normalize", action="store_true",
+        help="Z-score normalize feature columns before windowing.",
+    )
 
     # Cross-test specific parameters.
     parser.add_argument(
         "--cross_test",
         type=str,
         default=None,
-        help="Dataset name to cross-test on (e.g., switzerland, japan). "
-        "If set, the model trained on --dataset_name will be evaluated on this dataset.",
+        help="Dataset name to cross-test on (e.g., switzerland, japan, austria). "
+        "If set, the model trained on --dataset_name (or --dataset_names) will "
+        "be evaluated on this dataset.",
     )
     parser.add_argument(
         "--cross_test_path",
         type=str,
         default="./datasets/comcat/tests/",
         help="Base path containing test/ subfolders with cross-test CSVs.",
+    )
+    parser.add_argument(
+        "--cross_test_bin_size", type=float, default=None,
+        help="Bin size in days for cross-test data. Defaults to --bin_size_days.",
+    )
+    parser.add_argument(
+        "--cross_test_mag_threshold", type=float, default=None,
+        help="Magnitude threshold for cross-test anomaly labeling. Defaults "
+        "to --mag_threshold.",
+    )
+    parser.add_argument(
+        "--cross_test_anomaly_rate", type=float, default=None,
+        help="Anomaly rate for cross-test labeling. Defaults to --anomaly_rate.",
     )
 
     args = parser.parse_args()

@@ -42,13 +42,24 @@ def load_comcat_catalog(filepath: str) -> pd.DataFrame:
 
 
 def catalog_to_bins(catalog: pd.DataFrame, bin_size_days: float = 90.0,
-                    mag_threshold: float = 3.0) -> pd.DataFrame:
+                    mag_threshold: float = 3.0,
+                    anomaly_rate: float = None) -> pd.DataFrame:
     """Aggregate a catalog into regular time bins and label anomalies.
 
     Each row is one time bin of length ``bin_size_days`` with features:
     ``event_count``, ``max_magnitude``, ``mean_magnitude``, ``mean_depth``,
-    ``log_moment``. The ``class`` column is 1 (anomaly) if the bin contains at
-    least one earthquake with magnitude above ``mag_threshold``, else 0.
+    ``log_moment``.
+
+    Labeling modes:
+
+    * **Fixed threshold** (default): ``class = 1`` if ``max_magnitude >
+      mag_threshold`` in the bin, else ``0``.
+    * **Percentile-based** (when ``anomaly_rate`` is set): the top
+      ``anomaly_rate`` fraction of bins by ``max_magnitude`` are labeled
+      anomaly (class = 1), the rest normal (class = 0). This guarantees both
+      classes exist regardless of regional seismicity rates.
+
+    Bins with no events are always treated as normal (class = 0).
     """
     feature_columns = ["event_count", "max_magnitude", "mean_magnitude",
                        "mean_depth", "log_moment"]
@@ -85,9 +96,22 @@ def catalog_to_bins(catalog: pd.DataFrame, bin_size_days: float = 90.0,
         mean_depth[b] = depths[mask].mean()
         log_moment[b] = np.log10(1.0 + float(moments[mask].sum()))
 
-    labels = (max_mag > mag_threshold).astype(int)
-    # Bins with no events have NaN max_mag; treat them as normal (0).
-    labels[np.isnan(max_mag)] = 0
+    # --- Labeling ---
+    labels = np.zeros(n_bins, dtype=int)
+    valid_bins = ~np.isnan(max_mag)  # bins with at least one event
+
+    if anomaly_rate is not None and anomaly_rate > 0:
+        # Percentile-based: label top anomaly_rate fraction of valid bins as anomalies.
+        n_anomaly = max(1, int(round(anomaly_rate * valid_bins.sum())))
+        n_anomaly = min(n_anomaly, valid_bins.sum() - 1)  # keep at least one normal
+        valid_indices = np.where(valid_bins)[0]
+        # Sort valid bins by max_magnitude descending, pick top n_anomaly.
+        order = np.argsort(max_mag[valid_indices], kind="mergesort")[::-1]
+        anomaly_indices = valid_indices[order[:n_anomaly]]
+        labels[anomaly_indices] = 1
+    else:
+        # Fixed threshold.
+        labels[(max_mag > mag_threshold) & valid_bins] = 1
 
     df = pd.DataFrame({
         "event_count": counts,
@@ -100,9 +124,31 @@ def catalog_to_bins(catalog: pd.DataFrame, bin_size_days: float = 90.0,
     return df
 
 
+def zscore_normalize(df: pd.DataFrame) -> pd.DataFrame:
+    """Z-score normalize feature columns (exclude ``class``).
+
+    Each feature column is centered to zero mean and unit variance using
+    statistics computed from the dataframe itself. Columns with zero variance
+    are left unchanged (avoid division by zero).
+    """
+    feature_columns = [c for c in df.columns if c != "class"]
+    result = df.copy()
+    for col in feature_columns:
+        values = result[col].values
+        mu = float(np.mean(values))
+        sigma = float(np.std(values))
+        if sigma > 1e-12:
+            result[col] = (values - mu) / sigma
+        else:
+            result[col] = values - mu  # center only
+    return result
+
+
 def comcat_dataset_generator(path: str, context: int,
                              bin_size_days: float = 90.0,
-                             mag_threshold: float = 3.0):
+                             mag_threshold: float = 3.0,
+                             anomaly_rate: float = None,
+                             normalize: bool = False):
     """Generate windowed ComCat earthquake dataframes.
 
     Follows the repo convention: yields ``(file_name, dataframe)`` pairs where
@@ -119,6 +165,14 @@ def comcat_dataset_generator(path: str, context: int,
         Length of each time bin in days.
     mag_threshold : float, default 3.0
         Magnitude above which a bin is labeled as anomaly (class = 1).
+        Ignored if ``anomaly_rate`` is set.
+    anomaly_rate : float, optional
+        If set (e.g., 0.2), the top ``anomaly_rate`` fraction of bins by
+        ``max_magnitude`` in each catalog are labeled as anomalies, regardless
+        of magnitude. This guarantees both classes exist and makes anomaly
+        rates comparable across regions with different seismicity.
+    normalize : bool, default False
+        If True, z-score normalize feature columns before windowing.
     """
     print("Loading ComCat the dataset [...]")
 
@@ -136,7 +190,11 @@ def comcat_dataset_generator(path: str, context: int,
         catalog = load_comcat_catalog(filepath)
         binned = catalog_to_bins(catalog,
                                  bin_size_days=bin_size_days,
-                                 mag_threshold=mag_threshold)
+                                 mag_threshold=mag_threshold,
+                                 anomaly_rate=anomaly_rate)
+
+        if normalize:
+            binned = zscore_normalize(binned)
 
         binned = create_windowed_dataframe(binned, context)
         binned = binned.reset_index(drop=True)

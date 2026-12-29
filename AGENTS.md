@@ -63,10 +63,19 @@ The returned `dataframe` must have:
    ```
 2. Add an `elif` branch:
    ```python
-   elif args.dataset_name.lower() == 'comcat':
-       dataGenerator = comcat_dataset_generator(args.dataset_path, args.context)
+   elif args.dataset_name.lower() in ("comcat", "italy", "switzerland", "japan"):
+       dataGenerator = comcat_dataset_generator(
+           path=args.dataset_path,
+           context=args.context,
+           bin_size_days=args.bin_size_days,
+           mag_threshold=args.mag_threshold,
+           anomaly_rate=args.anomaly_rate,
+           normalize=args.normalize,
+       )
    ```
-3. The dataset folder (`datasets/comcat/`) is passed via `--dataset_path`.
+3. For multi-region training, use `--dataset_names` and `--dataset_paths` instead of `--dataset_name`/`--dataset_path`.
+4. The dataset folder (`datasets/comcat/`) is passed via `--dataset_path`.
+5. Optional: pass `--bin_size_days`, `--mag_threshold`, `--anomaly_rate`, or `--normalize` to control labeling and preprocessing.
 
 ### 3. Running a verification test
 
@@ -91,20 +100,75 @@ Chronos embeddings are cached under `.cache/<dataset_name>/<filename>_<context>.
 
 Each feature column is treated as an independent channel. The model embeds each column's context-window via Chronos, passes it through a BiLSTM + attention block, then feeds all channels into a linear head that outputs a single logit (BCEWithLogitsLoss). The number of channels is inferred from `train_X.shape[1]`.
 
-## ComCat earthquake dataset (planned)
+## ComCat earthquake dataset
 
 **File**: `utils/comcat_utils.py`
-**Function**: `comcat_dataset_generator(path, context, bin_size_days=90, mag_threshold=3.0)`
-**Dataset name**: `'comcat'`
-**Folder**: `datasets/comcat/`
+**Function**: `comcat_dataset_generator(path, context, bin_size_days=90, mag_threshold=3.0, anomaly_rate=None, normalize=False)`
+**Dataset names**: `'comcat'`, `'italy'`, `'switzerland'`, `'japan'` (all use the same generator)
+**Folder**: `datasets/comcat/` (training) and `datasets/comcat/tests/<name>/` (cross-test)
 
 Processing steps:
 1. Load a USGS ComCat CSV (columns: `time`, `depth`, `mag`, etc.).
 2. Convert `time` (ISO 8601) to days since first event.
-3. Bin into `bin_size_days` intervals (default **90 days**).
+3. Bin into `bin_size_days` intervals.
 4. Compute per-bin features: `event_count`, `max_magnitude`, `mean_magnitude`, `mean_depth`, `log_moment` (log10 seismic moment).
-5. Label `class = 1` if `max_magnitude > mag_threshold` in the bin (default **3.0**), else `0`.
-6. Apply `create_windowed_dataframe(df, context)` and yield `(fileName, df)`.
+5. Label anomalies using one of two modes:
+   - **Fixed threshold** (default): `class = 1` if `max_magnitude > mag_threshold` in the bin, else `0`.
+   - **Percentile-based** (when `anomaly_rate` is set, e.g., 0.2): the top `anomaly_rate` fraction of bins by `max_magnitude` are labeled anomaly, guaranteeing both classes exist regardless of regional seismicity rates.
+6. Optionally z-score normalize feature columns (`--normalize`).
+7. Apply `create_windowed_dataframe(df, context)` and yield `(fileName, df)`.
+
+### CLI arguments for ComCat
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--bin_size_days` | 30.0 | Time bin size in days |
+| `--mag_threshold` | 3.5 | Magnitude threshold for anomaly labeling |
+| `--anomaly_rate` | None | If set (e.g., 0.2), use percentile-based labeling instead of fixed threshold |
+| `--normalize` | False | Z-score normalize feature columns before windowing |
+
+### Multi-region training arguments
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--dataset_names` | None | Comma-separated dataset names for multi-region training (e.g., `italy,switzerland,japan`) |
+| `--dataset_paths` | None | Comma-separated dataset paths matching `--dataset_names` |
+
+### Cross-test CLI arguments
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--cross_test` | None | Dataset name to cross-test on (e.g., `switzerland`, `japan`, `austria`) |
+| `--cross_test_path` | ./datasets/comcat/tests/ | Base path for cross-test CSVs |
+| `--cross_test_bin_size` | None | Falls back to `--bin_size_days` if not set |
+| `--cross_test_mag_threshold` | None | Falls back to `--mag_threshold` if not set |
+| `--cross_test_anomaly_rate` | None | Falls back to `--anomaly_rate` if not set |
+
+### Example usage
+
+```bash
+# Train on Italy with fixed threshold, cross-test on Switzerland
+python main.py \
+  --dataset_path ./datasets/comcat/ --dataset_name italy \
+  --cross_test switzerland --cross_test_path ./datasets/comcat/tests/ \
+  --model ChronosLSTM --context 5 --num_epochs 100 --bin_size_days 30 --mag_threshold 4.0
+
+# Train on Italy with percentile labeling (20% anomalies), cross-test on Austria
+python main.py \
+  --dataset_path ./datasets/comcat/ --dataset_name italy \
+  --cross_test austria --cross_test_path ./datasets/comcat/tests/ \
+  --model ChronosLSTM --context 5 --num_epochs 100 \
+  --bin_size_days 30 --anomaly_rate 0.2 --cross_test_anomaly_rate 0.2
+
+# Multi-region training: Italy + Switzerland + Japan, cross-test on Austria
+python main.py \
+  --dataset_names italy,switzerland,japan \
+  --dataset_paths ./datasets/comcat/,./datasets/comcat/tests/switzerland/,./datasets/comcat/tests/ \
+  --cross_test austria --cross_test_path ./datasets/comcat/tests/ \
+  --model ChronosLSTM --context 5 --num_epochs 100 \
+  --bin_size_days 30 --anomaly_rate 0.2 --cross_test_anomaly_rate 0.2 \
+  --normalize
+```
 
 ### Context recommendation for ComCat
 
